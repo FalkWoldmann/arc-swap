@@ -278,16 +278,19 @@ impl LocalNode {
     ///
     /// Returns the generation (with tag).
     pub(crate) fn new_helping(&self, storage_addr: usize) -> usize {
-        let node = &self.node.get().expect("LocalNode::with ensures it is set");
+        let mut node = self.node.get().expect("LocalNode::with ensures it is set");
         debug_assert_eq!(node.in_use.load(Relaxed), NODE_USED);
-        let (gen, discard) = node.helping.get_debt(storage_addr, &self.helping);
-        if discard {
+        if self.helping.exhausted() {
             // Too many generations happened, make sure the writers give the poor node a break for
             // a while so they don't observe the generation wrapping around.
+            //
+            // We switch before starting the transaction, not after: the node has to stay ours
+            // until the transaction is confirmed and its debt paid.
             node.start_cooldown();
-            self.node.take();
+            node = Node::get();
+            self.node.set(Some(node));
         }
-        gen
+        node.helping.get_debt(storage_addr, &self.helping)
     }
 
     /// Confirm the helping transaction.
@@ -319,9 +322,13 @@ impl LocalNode {
         T: RefCnt,
         R: Fn() -> T,
     {
-        let node = &self.node.get().expect("LocalNode::with ensures it is set");
-        debug_assert_eq!(node.in_use.load(Relaxed), NODE_USED);
-        node.helping.help(&who.helping, storage_addr, replacement)
+        // Not looked up just once: `replacement` loads and that may switch us to another node.
+        let me = || {
+            let node = self.node.get().expect("LocalNode::with ensures it is set");
+            debug_assert_eq!(node.in_use.load(Relaxed), NODE_USED);
+            &node.helping
+        };
+        HelpingSlots::help(me, &who.helping, storage_addr, replacement)
     }
 }
 
@@ -351,7 +358,11 @@ static THREAD_HEAD: OnceCell<LocalNode> = OnceCell::new();
 
 #[cfg(test)]
 mod tests {
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+
     use super::*;
+    use crate::{ArcSwap, Guard};
 
     impl Node {
         fn is_empty(&self) -> bool {
@@ -369,5 +380,57 @@ mod tests {
     #[test]
     fn new_empty() {
         assert!(Node::get_thread().is_empty());
+    }
+
+    /// Guards filling all the fast slots, so further loads go through the helping slot.
+    fn fill_fast_slots(shared: &ArcSwap<usize>) -> Vec<Guard<Arc<usize>>> {
+        let cnt = Node::get_thread().fast_slots().len();
+        (0..cnt).map(|_| shared.load()).collect()
+    }
+
+    #[test]
+    fn generation_wrap() {
+        let shared = ArcSwap::from_pointee(42);
+        let _guards = fill_fast_slots(&shared);
+        LocalNode::with(|local| local.helping.exhaust());
+        for _ in 0..3 {
+            assert_eq!(42, **shared.load());
+        }
+    }
+
+    /// The wrap happens inside a writer, in the load it does to help a reader.
+    #[test]
+    fn generation_wrap_while_helping() {
+        let shared = ArcSwap::from_pointee(1);
+        let storage_addr = &shared.ptr as *const _ as usize;
+
+        // A reader in the middle of the helping transaction, as if on another thread.
+        let reader = LocalNode {
+            node: Cell::new(Some(Node::get())),
+            fast: FastLocal::default(),
+            helping: HelpingLocal::default(),
+        };
+        let gen = reader.new_helping(storage_addr);
+        let candidate = shared.ptr.load(SeqCst);
+
+        // On another instance, so the store below doesn't free the slots by paying them.
+        let other = ArcSwap::from_pointee(0);
+        let _guards = fill_fast_slots(&other);
+        LocalNode::with(|local| local.helping.exhaust());
+        // With a writer on it, the retired node can't be claimed again right away.
+        let old = Node::get_thread();
+        let old_space = old.helping.space_offer();
+        let reservation = old.reserve_writer();
+        shared.store(Arc::new(2));
+        drop(reservation);
+        assert!(!ptr::eq(old, Node::get_thread()));
+        assert_eq!(old_space, old.helping.space_offer());
+
+        let (debt, replacement) = reader
+            .confirm_helping(gen, Debt::encode::<Arc<usize>>(candidate))
+            .unwrap_err();
+        assert!(debt.pay::<Arc<usize>>(candidate));
+        let replacement = unsafe { Arc::from_raw(replacement as *const usize) };
+        assert_eq!(2, *replacement);
     }
 }

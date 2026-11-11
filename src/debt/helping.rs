@@ -66,13 +66,13 @@
 //! * The writer stores the outdated and possibly different-typed pointer in there and the reader
 //!   uses it.
 //!
-//! To mitigate that, every time the counter overflows we take the current node and un-assign it
-//! from our current thread. We mark it as in "cooldown" and let it in there until there are no
-//! writers messing with that node any more (if they are not on the node, they can't experience the
-//! ABA problem on it). After that, we are allowed to use it again.
+//! To mitigate that, every time the counter is about to overflow we take the current node and
+//! un-assign it from our current thread. We mark it as in "cooldown" and let it in there until
+//! there are no writers messing with that node any more (if they are not on the node, they can't
+//! experience the ABA problem on it). After that, we are allowed to use it again.
 //!
-//! This doesn't block the reader, it'll simply find *a* node next time ‒ this one, or possibly a
-//! different (or new) one.
+//! This doesn't block the reader, it'll simply find *a* node right away, before starting the
+//! transaction ‒ this one (if no writer is on it), or possibly a different (or new) one.
 //!
 //! # Orderings
 //!
@@ -125,6 +125,34 @@ pub const IDLE: usize = 0;
 pub(super) struct Local {
     // The generation counter.
     generation: Cell<usize>,
+}
+
+impl Local {
+    /// The generation following the current one.
+    fn next(&self) -> usize {
+        // Incrementing by 4 ensures we always have enough space for 2 bit of tags.
+        self.generation.get().wrapping_add(4)
+    }
+
+    /// Whether the next generation wraps around.
+    ///
+    /// The node must not see it, the caller needs to get another node first.
+    pub(super) fn exhausted(&self) -> bool {
+        self.next() == 0
+    }
+
+    #[cfg(test)]
+    pub(super) fn exhaust(&self) {
+        self.generation.set(0usize.wrapping_sub(4));
+    }
+}
+
+#[cfg(test)]
+impl Slots {
+    /// Address of the envelope the node currently owns.
+    pub(super) fn space_offer(&self) -> usize {
+        self.space_offer.load(SeqCst) as usize
+    }
 }
 
 // Make sure the pointers have 2 empty bits. Always.
@@ -186,13 +214,10 @@ impl Slots {
         &self.slot
     }
 
-    pub(super) fn get_debt(&self, storage_addr: usize, local: &Local) -> (usize, bool) {
-        // Incrementing by 4 ensures we always have enough space for 2 bit of tags.
-        let gen = local.generation.get().wrapping_add(4);
+    pub(super) fn get_debt(&self, storage_addr: usize, local: &Local) -> usize {
+        let gen = local.next();
         debug_assert_eq!(gen & GEN_TAG, 0);
         local.generation.set(gen);
-        // Signal the caller that the node should be sent to a cooldown.
-        let discard = gen == 0;
         let gen = gen | GEN_TAG;
         // We will sync by the write to the control. But we also sync the value of the previous
         // generation/released slot. That way we may re-confirm in the writer that the reader is
@@ -207,15 +232,20 @@ impl Slots {
         let prev = self.control.swap(gen, SeqCst);
         debug_assert_eq!(IDLE, prev, "Left control in wrong state");
 
-        (gen, discard)
+        gen
     }
 
-    pub(super) fn help<R, T>(&self, who: &Self, storage_addr: usize, replacement: &R)
+    /// Helps `who`, if it is in the middle of loading from the storage.
+    ///
+    /// `me` gives the slots of the node the current thread owns. It is asked again after each
+    /// `replacement`, because the load in there may move the thread to another node.
+    pub(super) fn help<'a, M, R, T>(me: M, who: &Self, storage_addr: usize, replacement: &R)
     where
+        M: Fn() -> &'a Self,
         T: RefCnt,
         R: Fn() -> T,
     {
-        debug_assert_eq!(IDLE, self.control.load(Relaxed));
+        debug_assert_eq!(IDLE, me().control.load(Relaxed));
         // Also acquires the auxiliary data in other variables.
         let mut control = who.control.load(SeqCst);
         loop {
@@ -227,7 +257,7 @@ impl Slots {
                 // Something is going on, let's have a better look.
                 GEN_TAG => {
                     debug_assert!(
-                        !ptr::eq(self, who),
+                        !ptr::eq(me(), who),
                         "Refusing to help myself, makes no sense"
                     );
                     // Get the address that other thread is trying to load from. By that acquire,
@@ -255,12 +285,14 @@ impl Slots {
                     // idle and the load doesn't re-enter write, so that's all fine.
                     let replacement = replacement();
                     let replace_addr = T::as_ptr(&replacement) as usize;
+                    // Only now, the node we had before the load may be someone else's by now.
+                    let mine = me();
                     // If we succeed in helping the other thread, we take their empty space in
                     // return for us that we pass to them. It's already there, the value is synced
                     // to us by Acquire on control.
                     let their_space = who.space_offer.load(SeqCst);
                     // Relaxed is fine, our own thread and nobody but us writes in here.
-                    let my_space = self.space_offer.load(SeqCst);
+                    let my_space = mine.space_offer.load(SeqCst);
                     // Relaxed is fine, we'll sync by the next compare-exchange. If we don't, the
                     // value won't ever be read anyway.
                     unsafe {
@@ -280,7 +312,7 @@ impl Slots {
                         Ok(_) => {
                             // We have successfully sent our replacement out (Release) and got
                             // their space in return (Acquire on that load above).
-                            self.space_offer.store(their_space, SeqCst);
+                            mine.space_offer.store(their_space, SeqCst);
                             // The ref count went with it, so forget about it here.
                             T::into_ptr(replacement);
                             // We have successfully helped out, so we are done.

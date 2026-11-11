@@ -1,3 +1,9 @@
+# Unreleased
+
+* Fix `load` panicking with "LocalNode::with ensures it is set" when a thread's
+  generation counter of the fallback slot wraps around (after 2^30 fallback
+  loads on 32-bit targets).
+
 # 1.9.5
 
 * Fix `load` returning a value stored into a different instance (type confusion)
